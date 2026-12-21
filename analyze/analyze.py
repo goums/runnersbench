@@ -41,7 +41,9 @@ def apply_providers(results, path):
     with open(path) as f:
         specs = {r["label"]: r for r in json.load(f)["runners"]}
     for r in results:
-        r["spec"] = {**r["spec"], **specs.get(r["spec"].get("label"), {})}
+        spec = specs.get(r["spec"].get("label"))
+        if spec:  # The entry replaces the stored one, so a field removed from providers.json goes too.
+            r["spec"] = {**spec, **{k: r["spec"][k] for k in ("rep", "slug") if k in r["spec"]}}
 
 
 def job_name(spec):
@@ -128,29 +130,55 @@ def virtualization(system):
     return vm or raw
 
 
-# A Redis build, PostHog's lint and Zod's tests back to back, priced as one job so per-minute rounding weighs
-# about as much as it does on a real CI run.
-CI_JOB = ["compile_redis", "posthog_lint", "zod_test"]
+# A Redis build, PostHog's lint and type check, and Zod's tests back to back, priced as one job so per-minute
+# rounding weighs about as much as it does on a real CI run. Macs skip the type check: it needs more memory than
+# the smallest ones have.
+CI_JOB = ["compile_redis", "posthog_lint", "posthog_typecheck", "zod_test"]
+CI_JOB_MACOS = [key for key in CI_JOB if key != "posthog_typecheck"]
 
 
 def ci_job_seconds(r):
-    parts = [get(r, "benchmarks", key, "seconds") for key in CI_JOB]
+    keys = CI_JOB_MACOS if get(r, "spec", "os") == "macos" else CI_JOB
+    parts = [get(r, "benchmarks", key, "seconds") for key in keys]
     return None if None in parts else sum(parts)
 
 
-def cost_per_job(r):
-    price, seconds = get(r, "spec", "price_per_minute"), ci_job_seconds(r)
-    if price is None or seconds is None:
+def docker_seconds(key):
+    # Earlier results timed a different image, so only builds of Plausible's count.
+    def extract(r):
+        if not (get(r, "benchmarks", "docker", "image") or "").startswith("plausible/analytics@"):
+            return None
+        return get(r, "benchmarks", "docker", key)
+    return extract
+
+
+# The CI job, then the cold and cached Docker builds, each its own job. Macs have no Docker, so theirs is the CI
+# job alone. A Linux runner missing a Docker build gets no total rather than one that looks faster.
+def ci_total_jobs(r):
+    jobs = [ci_job_seconds(r)]
+    if get(r, "spec", "os") != "macos":
+        jobs += [docker_seconds("build_seconds")(r), docker_seconds("cached_seconds")(r)]
+    return None if None in jobs else jobs
+
+
+def ci_total_seconds(r):
+    jobs = ci_total_jobs(r)
+    return None if jobs is None else sum(jobs)
+
+
+def ci_total_cost(r):
+    price, jobs = get(r, "spec", "price_per_minute"), ci_total_jobs(r)
+    if price is None or jobs is None:
         return None
-    return price * billed_seconds(seconds, get(r, "spec", "billing") or {}) / 60
+    return price * sum(billed_seconds(s, get(r, "spec", "billing") or {}) for s in jobs) / 60
 
 
 # Assigned to providers in alphabetical order; the site and README both read them from data.json.
 # Pinned per provider so adding one doesn't recolour the others.
 COLORS = {
-    "archil": "#66a80f", "avrea": "#4269d0", "blaze": "#c92a2a", "bitrise": "#492f5c", "blacksmith": "#efb118", "boat": "#ff725c", "buildkite": "#6cc5b0", "celesto": "#3ca951",
-    "checklane": "#ff8ab7", "depot": "#a463f2", "fasterci": "#0b7285", "flamewill": "#97bbf5", "github": "#9c6b4e", "groundbox": "#9498a0", "heaven": "#f08c00",
-    "homemade": "#a9c934", "incredibuild": "#ae3ec9", "instabox": "#2e9fd8", "jog": "#1c32ff", "latchkey": "#cc33aa", "luxor": "#2f4b7c", "monkci": "#5f3dc4", "namespace": "#d6336c", "runcloud": "#087f5b", "runjob": "#c2255c", "runloft": "#e8590c", "starsling": "#8f2d56", "ubicloud": "#8c8c1a", "warpbuild": "#00a3a3",
+    "archil": "#66a80f", "avrea": "#4269d0", "beam": "#228be6", "blaze": "#c92a2a", "bitrise": "#492f5c", "blacksmith": "#efb118", "boat": "#ff725c", "buildkite": "#6cc5b0", "celesto": "#3ca951",
+    "checklane": "#ff8ab7", "circleci": "#343a40", "coreload": "#862e9c", "depot": "#a463f2", "fasterci": "#0b7285", "flamewill": "#97bbf5", "github": "#9c6b4e", "groundbox": "#9498a0", "heaven": "#f08c00",
+    "homemade": "#a9c934", "incredibuild": "#ae3ec9", "instabox": "#2e9fd8", "jog": "#1c32ff", "latchkey": "#cc33aa", "luxor": "#2f4b7c", "monkci": "#5f3dc4", "namespace": "#d6336c", "runcloud": "#087f5b", "runjob": "#c2255c", "runloft": "#e8590c", "runson": "#20c997", "starsling": "#8f2d56", "tuist": "#b197fc", "ubicloud": "#8c8c1a", "warpbuild": "#00a3a3",
 }
 DEFAULT_COLOR = "#64748b"
 
@@ -178,21 +206,20 @@ def coordinates(network, location):
 # synthetic and a machine can be tuned for them, so they come last.
 METRIC_GROUPS = [
     ("Real-world workloads", [
-        ("ci_job", "CI job (s)", ci_job_seconds, False),
-        ("ci_cost", "$ per CI job", cost_per_job, False),
+        ("ci_job", "CI total (s)", ci_total_seconds, False),
+        ("ci_cost", "$ for CI total", ci_total_cost, False),
         ("zod_test", "Zod tests (s)", lambda r: get(r, "benchmarks", "zod_test", "seconds"), False),
         ("posthog_typecheck", "PostHog type check (s)", lambda r: get(r, "benchmarks", "posthog_typecheck", "seconds"), False),
         ("posthog_lint", "PostHog lint (s)", lambda r: get(r, "benchmarks", "posthog_lint", "seconds"), False),
         ("redis_build", "Redis build (s)", lambda r: get(r, "benchmarks", "compile_redis", "seconds"), False),
-        ("docker_cold", "Docker build, no cache (s)", lambda r: get(r, "benchmarks", "docker", "cold_seconds"), False),
-        ("docker_cached", "Docker build, cached (s)", lambda r: get(r, "benchmarks", "docker", "cached_seconds"), False),
+        ("docker_build", "Plausible Docker build (s)", docker_seconds("build_seconds"), False),
+        ("docker_cached", "Plausible Docker build, cached (s)", docker_seconds("cached_seconds"), False),
     ]),
     ("CI platform", [
         ("queue", "Queue (s)", lambda r: get(r, "timing", "queue_seconds"), False),
+        ("apt_install", "Package install (s)", lambda r: get(r, "benchmarks", "apt_install", "seconds"), False),
         ("cache_restore", "Cache restore 1 GB (s)", lambda r: get(r, "benchmarks", "cache", "restore_seconds"), False),
         ("cache_save", "Cache save 1 GB (s)", lambda r: get(r, "benchmarks", "cache", "save_seconds"), False),
-        ("download", "Download (MB/s)", lambda r: get(r, "benchmarks", "download", "mb_per_second"), True),
-        ("apt_install", "Package install (s)", lambda r: get(r, "benchmarks", "apt_install", "seconds"), False),
     ]),
     ("Hardware tests", [
         ("cpu_single", "CPU 1 thread (events/s)", lambda r: get(r, "benchmarks", "cpu_single", "events_per_second"), True),
@@ -203,6 +230,7 @@ METRIC_GROUPS = [
         ("rand_read", "4k rand read (IOPS)", lambda r: get(r, "benchmarks", "disk", "rand_read", "iops"), True),
         ("rand_write", "4k rand write (IOPS)", lambda r: get(r, "benchmarks", "disk", "rand_write", "iops"), True),
         ("fsync", "fsync writes (/s)", lambda r: get(r, "benchmarks", "fsync", "writes_per_second"), True),
+        ("download", "Download (MB/s)", lambda r: get(r, "benchmarks", "download", "mb_per_second"), True),
     ]),
 ]
 METRICS = [m for _, metrics in METRIC_GROUPS for m in metrics]
@@ -365,7 +393,10 @@ def main():
     summary = summarise(results)
     if args.providers:
         with open(args.providers) as f:
-            summary["compliance"] = json.load(f).get("compliance", {})
+            providers = json.load(f)
+        summary["compliance"] = providers.get("compliance", {})
+        for runner in summary["runners"]:
+            runner["website"] = providers.get("websites", {}).get(runner["provider"])
     if args.summary:
         with open(args.summary, "w") as f:
             json.dump(summary, f, indent=1)

@@ -7,9 +7,9 @@ const PLATFORMS = [
 ];
 
 const HEADLINES = [
-  ["ci_job", "Fastest CI job"],
-  ["ci_cost", "Cheapest CI job"],
-  ["docker_cold", "Fastest Docker build"],
+  ["ci_job", "Fastest CI total"],
+  ["ci_cost", "Cheapest CI total"],
+  ["docker_build", "Fastest Docker build"],
   ["queue", "Shortest queue"],
 ];
 
@@ -109,10 +109,19 @@ function caveat(runner, metric) {
 function renderCaveats(runners) {
   const flagged = runners.filter((r) => r.pricing_caveat);
   for (const node of document.querySelectorAll(".pricing-notes")) {
-    node.replaceChildren(...(flagged.length ? ["* Extra costs apply. These costs cover compute only and leave out: ",
-      ...flagged.flatMap((r, i) => [i ? " " : "", el("strong", { textContent: r.provider_name }), ` ${r.pricing_caveat}`])] : []));
+    const who = flagged.length === 1 ? `${flagged[0].provider_name} needs` : `${flagged.length} providers need`;
+    node.replaceChildren(...(flagged.length ? [el("details", {},
+      el("summary", {}, `* ${who} a plan or charge other fees, so their cost is compute only and isn't ranked cheapest. `,
+        el("span", { className: "more", textContent: "What's left out" })),
+      el("ul", {}, ...flagged.map((r) => el("li", {}, el("strong", { textContent: r.provider_name }), ` ${r.pricing_caveat}`))))] : []));
     node.hidden = !flagged.length;
   }
+}
+
+// The provider's name, linked to its website when providers.json has one. nofollow, so the links pass no search ranking.
+function providerLink(runner) {
+  if (!runner.website) return runner.provider_name;
+  return el("a", { className: "provider-link", href: runner.website, target: "_blank", rel: "nofollow noopener", textContent: runner.provider_name });
 }
 
 function swatch(runner) {
@@ -167,7 +176,7 @@ function renderStats(data) {
       el("div", { className: "label", textContent: label }),
       el("div", { className: "value" }, fmt(winner.medians[key], metric), ...winners.map((r) => caveat(r, metric)),
         el("span", { className: "unit", textContent: metric.label.startsWith("$") ? "" : unit(metric) })),
-      el("div", { className: "who" }, ...winners.flatMap((r, i) => [i ? ", " : "", swatch(r), r.provider_name])),
+      el("div", { className: "who" }, ...winners.flatMap((r, i) => [i ? ", " : "", swatch(r), providerLink(r)])),
       feesLine(data.runners, metric)));
   }
 }
@@ -218,56 +227,60 @@ function renderTables(data) {
   const baseline = runners.find((r) => r.provider === "github") ?? null;
   document.getElementById("vs-control").hidden = !baseline;
   document.getElementById("vs-legend").textContent = baseline ? `Multiples of ${baseline.label} · above 1× is better` : "";
-  document.getElementById("benchmarks-caption").textContent =
-    `${runners.length} runners · ${metrics.length} metrics · median of ${Math.max(...runners.map((r) => r.sample_count))} runs · benchmark v${data.benchmark_versions.join(", ")}`;
+  const machines = runners[0]?.platform === "macos" ? "each provider's smallest Apple Silicon Mac" : "4 vCPU machines";
+  document.getElementById("benchmarks-caption").textContent = `median of ${Math.max(...runners.map((r) => r.sample_count))} runs · ${machines}`;
+  // Runners are rows and metrics are columns, so new runners make the table longer, not wider.
   const benchmarks = document.getElementById("benchmarks");
-  table(
-    benchmarks,
-    [
-      el("th", { className: "corner" }, el("button", { className: "sort", type: "button", title: "Restore the default order", textContent: "Metric" })),
-      ...runners.map((r, i) => {
-        const th = el("th", { className: "provider", title: r.label, style: `--provider:${color(r.provider)}` }, el("span", { textContent: r.provider_name }));
-        th.dataset.col = r.label;
-        th.dataset.index = i;
+  const hw = (m) => (m.group === HARDWARE ? " hw" : "");
+  const groups = [];
+  for (const m of metrics) {
+    if (groups.at(-1)?.metrics[0].group === m.group) groups.at(-1).metrics.push(m);
+    else groups.push({ metrics: [m] });
+  }
+  benchmarks.append(
+    el("thead", {},
+      el("tr", { className: "groups" },
+        el("th", { className: "corner", rowSpan: 2 }, el("button", { className: "sort", type: "button", title: "Sort by CI total, fastest first", textContent: "Runner" })),
+        ...groups.map((g) => el("th", { className: `group${hw(g.metrics[0])}`, colSpan: g.metrics.length, scope: "colgroup", textContent: g.metrics[0].group }))),
+      el("tr", {}, ...metrics.map((m) => {
+        const th = el("th", { className: `metric${hw(m)}`, scope: "col" },
+          el("button", { className: "sort", type: "button", title: `Sort runners by ${m.label}` },
+            m.label.replace(/^\$ per (.*)/, "Cost per $1").replace(/^\$ for (.*)/, "Cost of $1").replace(/ \([^)]+\)$/, "")),
+          el("span", { className: "metric-unit" }, m.label.startsWith("$") ? "cents" : unit(m).trim().replace(/^s$/, "seconds"), hint(m)),
+          el("span", { className: "sort-order" }));
+        th.dataset.row = m.key;
+        th.dataset.higher = m.higher_is_better ? "1" : "";
         return th;
-      }),
-    ],
-    groupedRows(metrics, runners.length + 1, (m) => {
-      const label = el(
-        "td",
-        {},
-        el("button", { className: "sort", type: "button", title: `Sort runners by ${m.label}`, textContent: m.label.replace(/^\$ per (.*)/, "Cost per $1") }),
-        hint(m),
-        el("span", { className: "sort-order" }),
-      );
-      label.dataset.row = m.key;
-      label.dataset.higher = m.higher_is_better ? "1" : "";
-      return [
-        label,
-        ...runners.map((r) => {
-          const value = r.medians[m.key];
-          const isBest = value !== null && value === bests[m.key] && eligible(r, m);
-          const className = isBest ? "num best" : withFees[m.key] === r ? "num lowest-fees" : eligible(r, m) ? "num" : "num caveated";
-          const vsBase = baseline && r !== baseline ? relative(value, baseline.medians[m.key], m) : null;
-          const cell = el("td", { className },
-            el("span", { className: "raw-value", textContent: compact(value, m) }),
-            el("span", { className: "vs-value", textContent: r === baseline && value !== null ? "1×" : vsBase === null ? "–" : times(vsBase) }));
-          if (value !== null) cell.append(caveat(r, m) ?? "");
-          cell.title = rangeText(r, m);
-          if (vsBase !== null) cell.title += ` · ${comparison(vsBase, m, "GitHub")}`;
-          if (vsBase !== null && eligible(r, m)) cell.style.setProperty("--vsheat", vsHue(vsBase));
-          const ratio = eligible(r, m) ? ratioToBest(value, bests[m.key], m) : null;
-          if (ratio !== null) {
-            cell.style.setProperty("--heat", heatHue(ratio));
-            cell.title += ` · ${Math.round(ratio * 100)}% of the best`;
-          }
-          cell.dataset.row = m.key;
-          cell.dataset.col = r.label;
-          cell.dataset.value = value ?? "";
-          return cell;
-        }),
-      ];
-    }),
+      }))),
+    el("tbody", {}, ...runners.map((r, i) => {
+      const name = el("th", { className: "runner", scope: "row", title: r.label }, swatch(r), providerLink(r));
+      name.dataset.col = r.label;
+      const tr = el("tr", {}, name, ...metrics.map((m) => {
+        const value = r.medians[m.key];
+        const isBest = value !== null && value === bests[m.key] && eligible(r, m);
+        const className = isBest ? "num best" : withFees[m.key] === r ? "num lowest-fees" : eligible(r, m) ? "num" : "num caveated";
+        const vsBase = baseline && r !== baseline ? relative(value, baseline.medians[m.key], m) : null;
+        const cell = el("td", { className: className + hw(m) },
+          el("span", { className: "raw-value", textContent: compact(value, m) }),
+          el("span", { className: "vs-value", textContent: r === baseline && value !== null ? "1×" : vsBase === null ? "–" : times(vsBase) }));
+        if (value !== null) cell.append(caveat(r, m) ?? "");
+        cell.title = rangeText(r, m);
+        if (vsBase !== null) cell.title += ` · ${comparison(vsBase, m, "GitHub")}`;
+        if (vsBase !== null && eligible(r, m)) cell.style.setProperty("--vsheat", vsHue(vsBase));
+        const ratio = eligible(r, m) ? ratioToBest(value, bests[m.key], m) : null;
+        if (ratio !== null) {
+          cell.style.setProperty("--heat", heatHue(ratio));
+          cell.title += ` · ${Math.round(ratio * 100)}% of the best`;
+        }
+        cell.dataset.row = m.key;
+        cell.dataset.col = r.label;
+        cell.dataset.value = value ?? "";
+        return cell;
+      }));
+      tr.dataset.runner = r.label;
+      tr.dataset.index = i;
+      return tr;
+    })),
   );
 
   document.getElementById("runners-caption").textContent = `${runners.length} runners · as reported by each machine`;
@@ -277,7 +290,7 @@ function renderTables(data) {
     runnersTable,
     headers,
     runners.map((r) => [
-      stacked([swatch(r), r.provider_name], r.label, "provider"),
+      stacked([swatch(r), providerLink(r)], r.label, "provider"),
       truncate([...new Set(r.cpu_models.map(cpuName))].join(", "), 26),
       textCell([r.vcpus, r.memory_gib && `${r.memory_gib} GiB`, r.disk_gb && `${r.disk_gb} GB`].filter(Boolean).join(" · ") || null),
       stacked([r.price_per_minute === null ? "–" : `$${r.price_per_minute}/min`, caveat(r) ?? ""], r.billing),
@@ -308,7 +321,7 @@ function cpuName(model) {
 function complianceCell(entry) {
   const parts = complianceParts(entry);
   if (!parts.length) return el("td", { className: "muted", textContent: "–", title: entry?.note ?? "No claim found on the provider's site" });
-  const link = el("a", { href: entry.source, title: entry.note ?? "As stated by the provider" },
+  const link = el("a", { href: entry.source, rel: "nofollow", title: entry.note ?? "As stated by the provider" },
     ...parts.flatMap((part, i) => (i ? [el("br"), part] : [part])));
   return el("td", { className: entry.soc2 === "In progress" ? "muted" : "" }, link);
 }
@@ -350,6 +363,8 @@ function enableHighlighting(node) {
   node.addEventListener("click", (e) => {
     const cell = e.shiftKey && e.target.closest("[data-row], [data-col]");
     if (!cell) return;
+    // Shift-clicking a provider's name highlights its row rather than opening the link in a new window.
+    e.preventDefault();
     getSelection().removeAllRanges();
     const { row, col } = cell.dataset;
     if (row && col) toggle(cells, `${row}|${col}`);
@@ -369,48 +384,49 @@ function enableHighlighting(node) {
   return reset;
 }
 
-// Reorders the runner columns by one metric row, best first or worst first. Runners without a value go last.
+// Reorders the runner rows by one metric, best first or worst first. Runners without a value go last.
+const DEFAULT_SORT = { row: "ci_job", bestFirst: true };
+
 function enableSorting(node) {
-  let sort = null;
+  let sort = DEFAULT_SORT;
 
   const apply = () => {
-    const headers = [...node.querySelectorAll("thead th[data-col]")];
-    const original = headers.sort((a, b) => a.dataset.index - b.dataset.index).map((th) => th.dataset.col);
-    const label = sort && node.querySelector(`tbody td[data-row="${sort.row}"]:not([data-col])`);
+    const body = node.tBodies[0];
+    if (!body) return;
+    const original = [...body.rows].sort((a, b) => a.dataset.index - b.dataset.index);
+    const label = sort && node.querySelector(`thead th[data-row="${sort.row}"]`);
     let order = original;
     if (label) {
-      const values = new Map(
-        [...node.querySelectorAll(`td[data-row="${sort.row}"][data-col]`)].map((c) => [c.dataset.col, c.dataset.value === "" ? null : Number(c.dataset.value)]),
-      );
+      const value = (tr) => {
+        const v = tr.querySelector(`td[data-row="${sort.row}"]`)?.dataset.value;
+        return v ? Number(v) : null;
+      };
       const sign = (label.dataset.higher === "1") === sort.bestFirst ? -1 : 1;
       order = [...original].sort((a, b) => {
-        const x = values.get(a);
-        const y = values.get(b);
+        const x = value(a);
+        const y = value(b);
         if (x === null || y === null) return (x === null) - (y === null);
         return sign * (x - y);
       });
     }
-    for (const tr of node.querySelectorAll("tr")) {
-      const cells = new Map([...tr.querySelectorAll("[data-col]")].map((c) => [c.dataset.col, c]));
-      if (cells.size) tr.append(...order.map((col) => cells.get(col)));
-    }
-    for (const td of node.querySelectorAll("tbody td[data-row]:not([data-col])")) {
-      td.classList.toggle("sorted", td === label);
-      td.querySelector(".sort-order").textContent = td === label ? (sort.bestFirst ? "best first" : "worst first") : "";
+    body.append(...order);
+    for (const th of node.querySelectorAll("thead th[data-row]")) {
+      th.classList.toggle("sorted", th === label);
+      th.querySelector(".sort-order").textContent = th === label ? (sort.bestFirst ? "best first" : "worst first") : "";
     }
   };
 
   node.addEventListener("click", (e) => {
     const button = !e.shiftKey && e.target.closest("button.sort");
     if (!button) return;
-    const row = button.closest("td")?.dataset.row;
-    sort = !row ? null : sort?.row === row ? { row, bestFirst: !sort.bestFirst } : { row, bestFirst: true };
+    const row = button.closest("th")?.dataset.row;
+    sort = !row ? DEFAULT_SORT : sort.row === row ? { row, bestFirst: !sort.bestFirst } : { row, bestFirst: true };
     apply();
   });
   return apply;
 }
 
-const DEFAULT_PICKS = ["ci_job", "ci_cost", "download"];
+const DEFAULT_PICKS = ["ci_job", "ci_cost"];
 let picks = (new URLSearchParams(location.search).get("pick") ?? localStorage.getItem("picks") ?? DEFAULT_PICKS.join(","))
   .split(",")
   .filter(Boolean);
@@ -469,7 +485,7 @@ function renderCustom(data) {
     const marks = chosen.map((m) => caveat(r, m)).filter(Boolean);
     const rowClass = marks.length ? "row caveated" : entry === winner ? "row best" : "row";
     return el("div", { className: rowClass, title: [r.label, ...breakdown].join("\n") },
-      el("span", { className: "name" }, swatch(r), r.provider_name),
+      el("span", { className: "name" }, swatch(r), providerLink(r)),
       el("div", { className: "track" }, fill),
       el("span", { className: "val" }, String(Math.round(score * 100)), ...marks),
       ...chosen.map((m) => {
@@ -483,19 +499,45 @@ function renderCustom(data) {
   }
 }
 
+// Only the first group's boards show until "Show all" is clicked; kept across platform tabs.
+let allBoards = false;
+
 function renderBoards(data) {
   const container = document.getElementById("boards");
+  const first = data.metrics.find((m) => ranked(data.runners, m).length)?.group;
+  const extra = [];
   let group = null;
   for (const metric of data.metrics) {
     const order = ranked(data.runners, metric);
     if (!order.length) continue;
+    const add = (node) => {
+      if (metric.group !== first) {
+        node.hidden = !allBoards;
+        extra.push(node);
+      }
+      container.append(node);
+    };
     if (metric.group !== group) {
+      if (group === first) {
+        const toggle = el("button", { type: "button", className: "show-all" });
+        const label = () => {
+          toggle.textContent = allBoards ? "Show fewer" : "Show all";
+          toggle.setAttribute("aria-expanded", allBoards);
+        };
+        label();
+        toggle.addEventListener("click", () => {
+          allBoards = !allBoards;
+          for (const node of extra) node.hidden = !allBoards;
+          label();
+        });
+        container.append(toggle);
+      }
       group = metric.group;
-      container.append(el("h3", { className: "group-title", textContent: group }));
+      add(el("h3", { className: "group-title", textContent: group }));
     }
     const max = Math.max(...order.map((r) => r.ranges?.[metric.key]?.[1] ?? r.medians[metric.key]));
     const top = best(data.runners, metric);
-    container.append(el("div", { className: "board" },
+    add(el("div", { className: "board" },
       el("h3", {}, metric.label, hint(metric)),
       ...order.map((r) => {
         const value = r.medians[metric.key];
@@ -514,7 +556,7 @@ function renderBoards(data) {
         const rowClass = r === lowestWithFees(data.runners, metric) ? "row lowest-fees"
           : !eligible(r, metric) ? "row caveated" : value === top ? "row best" : "row";
         return el("div", { className: rowClass, title: `${r.label} · ${rangeText(r, metric)}` },
-          el("span", { className: "name" }, swatch(r), r.provider_name),
+          el("span", { className: "name" }, swatch(r), providerLink(r)),
           track,
           el("span", { className: "val" }, fmt(value, metric), caveat(r, metric), rowClass === "row lowest-fees"
             ? el("span", { className: "spread", textContent: "+ fees" })
@@ -536,6 +578,18 @@ function niceStep(span, count) {
   return [1, 2, 5, 10].map((f) => f * power).find((step) => step >= raw);
 }
 
+// Gridlines at round numbers between lo and hi, denser when the range spans less than a few powers of ten.
+function logTicks(lo, hi, count) {
+  for (const factors of [[1], [1, 2, 5], [1, 1.5, 2, 3, 5, 7], [1, 1.5, 2, 3, 4, 5, 6, 7, 8, 9]]) {
+    const ticks = [];
+    for (let p = 10 ** Math.floor(Math.log10(lo)); p <= hi; p *= 10) {
+      for (const f of factors) if (f * p >= lo && f * p <= hi) ticks.push(Number((f * p).toPrecision(3)));
+    }
+    if (ticks.length >= count) return ticks;
+  }
+  return [Number(lo.toPrecision(2)), Number(hi.toPrecision(2))];
+}
+
 let measurer;
 function textWidth(text, font) {
   measurer ??= document.createElement("canvas").getContext("2d");
@@ -544,6 +598,8 @@ function textWidth(text, font) {
 }
 
 let scatterView = null;
+// On unless the visitor turned it off, which stores "".
+let scatterLog = localStorage.getItem("scatter-log") !== "";
 
 function renderScatter(view) {
   scatterView = view;
@@ -568,19 +624,31 @@ function drawScatter() {
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
   const secs = points.map((r) => r.medians.ci_job);
-  const step = niceStep(Math.max(...secs) - Math.min(...secs), width < 600 ? 4 : 7);
-  const x0 = Math.floor(Math.min(...secs) / step) * step;
-  const x1 = Math.max(Math.ceil(Math.max(...secs) / step) * step, x0 + step);
   const cents = points.map((r) => r.medians.ci_cost * 100);
-  const yStep = niceStep(Math.max(...cents), 5);
-  const yTicks = Array.from({ length: Math.ceil(Math.max(...cents) / yStep) + 1 }, (_, i) => Number((i * yStep).toPrecision(3)));
-  const hi = yTicks.at(-1);
-  const sx = (v) => pad.left + ((v - x0) / (x1 - x0)) * plotW;
-  const sy = (c) => pad.top + ((hi - c) / hi) * plotH;
+  let xTicks, sx, sy, yTicks;
+  if (scatterLog) {
+    // A little room past the outermost dots, so they don't sit on the frame.
+    const [x0, x1] = [Math.min(...secs) / 1.08, Math.max(...secs) * 1.08];
+    const [y0, y1] = [Math.min(...cents) / 1.25, Math.max(...cents) * 1.25];
+    xTicks = logTicks(x0, x1, width < 600 ? 3 : 4);
+    yTicks = logTicks(y0, y1, 4);
+    sx = (v) => pad.left + (Math.log(v / x0) / Math.log(x1 / x0)) * plotW;
+    sy = (c) => pad.top + (Math.log(y1 / c) / Math.log(y1 / y0)) * plotH;
+  } else {
+    const step = niceStep(Math.max(...secs) - Math.min(...secs), width < 600 ? 4 : 7);
+    const x0 = Math.floor(Math.min(...secs) / step) * step;
+    const x1 = Math.max(Math.ceil(Math.max(...secs) / step) * step, x0 + step);
+    xTicks = Array.from({ length: Math.round((x1 - x0) / step) + 1 }, (_, i) => Number((x0 + i * step).toPrecision(6)));
+    const yStep = niceStep(Math.max(...cents), 5);
+    yTicks = Array.from({ length: Math.ceil(Math.max(...cents) / yStep) + 1 }, (_, i) => Number((i * yStep).toPrecision(3)));
+    const hi = yTicks.at(-1);
+    sx = (v) => pad.left + ((v - x0) / (x1 - x0)) * plotW;
+    sy = (c) => pad.top + ((hi - c) / hi) * plotH;
+  }
 
-  const chart = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "CI job time against cost per job for each runner" });
+  const chart = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "CI total time against its cost for each runner" });
   const grid = svg("g", { class: "axis" });
-  for (let v = x0; v <= x1 + step / 1000; v += step) {
+  for (const v of xTicks) {
     grid.append(svg("line", { x1: sx(v), x2: sx(v), y1: pad.top, y2: pad.top + plotH }),
       svg("text", { x: sx(v), y: pad.top + plotH + 18, "text-anchor": "middle" }, `${Math.round(v * 10) / 10}`));
   }
@@ -588,8 +656,8 @@ function drawScatter() {
     grid.append(svg("line", { x1: pad.left, x2: pad.left + plotW, y1: sy(c), y2: sy(c) }),
       svg("text", { x: pad.left - 8, y: sy(c) + 4, "text-anchor": "end" }, `${c}¢`));
   }
-  grid.append(svg("text", { class: "title", x: pad.left + plotW / 2, y: height - 10, "text-anchor": "middle" }, "CI job (s) · further left is faster"),
-    svg("text", { class: "title", x: pad.left - 8, y: 16 }, "Cost per CI job · lower is cheaper"));
+  grid.append(svg("text", { class: "title", x: pad.left + plotW / 2, y: height - 10, "text-anchor": "middle" }, "CI total (s) · further left is faster"),
+    svg("text", { class: "title", x: pad.left - 8, y: 16 }, "Cost of CI total · lower is cheaper"));
   chart.append(grid);
   if (front.length > 1) {
     chart.append(svg("polyline", { class: "frontier", points: front.map((r) => `${sx(r.medians.ci_job)},${sy(r.medians.ci_cost * 100)}`).join(" ") }));
@@ -598,20 +666,27 @@ function drawScatter() {
   // Each label goes in the first spot around its dot that doesn't overlap a dot or another label.
   // The far spots get a leader line back to the dot.
   const family = getComputedStyle(node).fontFamily;
-  const taken = points.map((r) => {
-    const [x, y] = [sx(r.medians.ci_job), sy(r.medians.ci_cost * 100)];
-    return [x - 7, y - 7, x + 7, y + 7];
-  });
-  const clear = (box) => box[0] >= pad.left + 2 && box[2] <= width && box[1] >= pad.top - 6 && box[3] <= pad.top + plotH
-    && !taken.some((t) => box[0] < t[2] + 2 && box[2] + 2 > t[0] && box[1] < t[3] + 1 && box[3] + 1 > t[1]);
   const order = [...front, ...points.filter((r) => !front.includes(r)).sort((a, b) => a.medians.ci_job - b.medians.ci_job)];
-  const groups = new Map();
+  // Runners whose dots would land on the same spot share one label, with their dots side by side.
+  const clusters = [];
   for (const r of order) {
     const [x, y] = [sx(r.medians.ci_job), sy(r.medians.ci_cost * 100)];
-    const onFront = front.includes(r);
-    const w = textWidth(r.provider_name, `${onFront ? 600 : 400} 12px ${family}`);
-    const near = [[10, 0], [-10 - w, 0], [-w / 2, -16], [-w / 2, 15], [8, -12], [8, 12], [-8 - w, -12], [-8 - w, 12]];
-    const far = [[18, -26], [18, 26], [-18 - w, -26], [-18 - w, 26], [-w / 2, -34], [-w / 2, 34]];
+    const same = clusters.find((c) => Math.hypot(c.x - x, c.y - y) < 4);
+    if (same) same.members.push(r);
+    else clusters.push({ x, y, members: [r] });
+  }
+  const dotX = (c, i) => c.x + (i - (c.members.length - 1) / 2) * 8;
+  const taken = clusters.flatMap((c) => c.members.map((_, i) => [dotX(c, i) - 7, c.y - 7, dotX(c, i) + 7, c.y + 7]));
+  const clear = (box) => box[0] >= pad.left + 2 && box[2] <= width && box[1] >= pad.top - 6 && box[3] <= pad.top + plotH
+    && !taken.some((t) => box[0] < t[2] + 2 && box[2] + 2 > t[0] && box[1] < t[3] + 1 && box[3] + 1 > t[1]);
+  for (const c of clusters) {
+    const { x, y, members } = c;
+    const onFront = members.some((r) => front.includes(r));
+    const name = members.map((r) => r.provider_name).join(", ");
+    const w = textWidth(name, `${onFront ? 600 : 400} 12px ${family}`);
+    const half = (members.length - 1) * 4;
+    const near = [[10 + half, 0], [-10 - half - w, 0], [-w / 2, -16], [-w / 2, 15], [8 + half, -12], [8 + half, 12], [-8 - half - w, -12], [-8 - half - w, 12]];
+    const far = [[18 + half, -26], [18 + half, 26], [-18 - half - w, -26], [-18 - half - w, 26], [-w / 2, -34], [-w / 2, 34]];
     const spots = [...near, ...far].map(([dx, dy]) => [x + dx, y + dy + 4]);
     const box = ([tx, ty]) => [tx, ty - 11, tx + w, ty + 2];
     const index = spots.findIndex((s) => clear(box(s)));
@@ -626,22 +701,31 @@ function drawScatter() {
         leader = svg("line", { class: "leader", x1: x + ((ax - x) / d) * 7, y1: y + ((ay - y) / d) * 7, x2: ax, y2: ay });
       }
     }
-    const tip = `${r.provider_name} · ${r.label}\n${fmt(r.medians.ci_job, { label: "" })} s · ${compact(r.medians.ci_cost, cost)} per job${eligible(r, cost) ? "" : " + fees"}`;
-    groups.set(r, svg("g", { class: onFront ? "pt front" : "pt" },
+    const tip = members.map((r) => `${r.provider_name} · ${r.label}\n${fmt(r.medians.ci_job, { label: "" })} s · ${compact(r.medians.ci_cost, cost)}${eligible(r, cost) ? "" : " + fees"}`).join("\n\n");
+    chart.append(svg("g", { class: onFront ? "pt front" : "pt" },
       svg("title", {}, tip),
       leader,
-      svg("circle", { class: eligible(r, cost) ? "dot" : "dot hollow", cx: x, cy: y, r: 6, style: `--provider:${color(r.provider)}` }),
-      svg("text", { class: spot ? "name" : "name spare", x: tx, y: ty }, r.provider_name)));
+      ...members.map((r, i) => svg("circle", { class: eligible(r, cost) ? "dot" : "dot hollow", cx: dotX(c, i), cy: y, r: 6, style: `--provider:${color(r.provider)}` })),
+      svg("text", { class: spot ? "name" : "name spare", x: tx, y: ty }, name)));
   }
-  chart.append(...points.map((r) => groups.get(r)));
   node.append(chart);
 
-  const notes = ["Bottom left is best."];
+  const notes = [scatterLog ? "Bottom left is best. Both axes are logarithmic, so equal distances are equal ratios." : "Bottom left is best."];
   if (front.length) notes.push(`The dashed line joins the runners that nothing beats on both speed and cost: ${front.map((r) => r.provider_name).join(", ")}.`);
   if (points.some((r) => !eligible(r, cost))) notes.push("Hollow dots leave out plan or other fees.");
   if (chart.querySelector(".spare")) notes.push("Where dots crowd together, hover or tap one to see its name.");
-  if (unpriced.length) notes.push(`Not shown, no price: ${unpriced.map((r) => r.provider_name).join(", ")}.`);
+  if (unpriced.length) notes.push(`Not shown, missing a price or a result: ${unpriced.map((r) => r.provider_name).join(", ")}.`);
   node.append(el("p", { className: "caption scatter-notes", textContent: notes.join(" ") }));
+}
+
+function enableScatterLog() {
+  const toggle = document.getElementById("log-toggle");
+  toggle.checked = scatterLog;
+  toggle.addEventListener("change", () => {
+    scatterLog = toggle.checked;
+    localStorage.setItem("scatter-log", scatterLog ? "1" : "");
+    if (scatterView) drawScatter();
+  });
 }
 
 function enableScatterResize() {
@@ -659,7 +743,7 @@ function saveCompare() {
   history.replaceState(null, "", url);
 }
 
-// GitHub against the fastest CI job, or the two fastest when there's no GitHub runner.
+// GitHub against the fastest CI total, or the two fastest when there's no GitHub runner.
 function defaultCompare(runners, metrics) {
   const order = ranked(runners, metrics.find((m) => m.key === "ci_job"));
   const first = runners.find((r) => r.provider === "github") ?? order[1];
@@ -716,12 +800,12 @@ function renderCompare(data) {
   table(
     tableNode,
     ["Metric", ...picked.map((r) => el("th", { className: "provider", style: `--provider:${color(r.provider)}` },
-      r.provider_name, el("span", { className: "sub", textContent: r.label })))],
+      providerLink(r), el("span", { className: "sub", textContent: r.label })))],
     groupedRows(metrics.filter((m) => picked.some((r) => r.medians[m.key] !== null)), picked.length + 1, (m) => {
       const values = picked.map((r) => (eligible(r, m) ? r.medians[m.key] : null)).filter((v) => v !== null);
       const top = values.length > 1 ? (m.higher_is_better ? Math.max(...values) : Math.min(...values)) : null;
       return [
-        el("td", {}, m.label.replace(/^\$ per (.*)/, "Cost per $1"), hint(m)),
+        el("td", {}, m.label.replace(/^\$ per (.*)/, "Cost per $1").replace(/^\$ for (.*)/, "Cost of $1"), hint(m)),
         ...picked.map((r) => {
           const value = r.medians[m.key];
           const ratio = r === base ? null : relative(value, base.medians[m.key], m);
@@ -740,6 +824,148 @@ function renderCompare(data) {
     el("p", { className: "caption", textContent: `Each multiple compares with ${base.provider_name} · bold is the best of these runners` }),
     el("div", { className: "scroll" }, tableNode),
   );
+}
+
+// From history.json, which older publishes don't have; the section stays hidden without it.
+let historyData = null;
+let historyView = null;
+let historyMetric = new URLSearchParams(location.search).get("history");
+// Off unless the visitor turned it on, which stores "1".
+let historyLog = localStorage.getItem("history-log") === "1";
+const DAY = 86400000;
+
+function historySeries(runners, metric) {
+  return runners
+    .map((r) => ({ r, points: (historyData.runners[r.label] ?? []).filter((p) => p.values[metric.key] !== undefined) }))
+    .filter((s) => s.points.length);
+}
+
+function renderHistory(view) {
+  historyView = view;
+  const section = document.getElementById("s-history");
+  const select = document.getElementById("history-metric");
+  const available = historyData ? view.metrics.filter((m) => historySeries(view.runners, m).some((s) => s.points.length > 1)) : [];
+  section.hidden = !available.length;
+  document.querySelector('.section-nav a[href="#s-history"]').hidden = section.hidden;
+  if (section.hidden) return;
+  // Without a choice, the first metric that most runners have more than one run of.
+  const spread = (m) => historySeries(view.runners, m).filter((s) => s.points.length > 1).length;
+  const metric = available.find((m) => m.key === historyMetric)
+    ?? available.find((m) => spread(m) * 2 >= view.runners.length) ?? available[0];
+  const groups = [...new Set(available.map((m) => m.group))];
+  select.replaceChildren(...groups.map((g) => el("optgroup", { label: g },
+    ...available.filter((m) => m.group === g).map((m) => el("option", { value: m.key, textContent: m.label, selected: m === metric })))));
+  drawHistory();
+}
+
+function enableHistory() {
+  const select = document.getElementById("history-metric");
+  select.addEventListener("change", () => {
+    historyMetric = select.value;
+    const url = new URL(location.href);
+    url.searchParams.set("history", historyMetric);
+    history.replaceState(null, "", url);
+    drawHistory();
+  });
+  const log = document.getElementById("history-log");
+  log.checked = historyLog;
+  log.addEventListener("change", () => {
+    historyLog = log.checked;
+    localStorage.setItem("history-log", historyLog ? "1" : "");
+    if (historyView) drawHistory();
+  });
+  const node = document.getElementById("history");
+  new ResizeObserver(() => {
+    if (historyView && !document.getElementById("s-history").hidden && String(node.clientWidth) !== node.dataset.width) drawHistory();
+  }).observe(node);
+}
+
+// Drawn at the container's pixel width, like the price and speed chart.
+function drawHistory() {
+  const node = document.getElementById("history");
+  const { runners, metrics } = historyView;
+  const metric = metrics.find((m) => m.key === document.getElementById("history-metric").value);
+  const series = historySeries(runners, metric);
+  const missing = runners.filter((r) => !series.some((s) => s.r === r));
+  node.replaceChildren();
+
+  const width = node.clientWidth;
+  node.dataset.width = width;
+  const height = Math.round(Math.min(Math.max(width * 0.45, 300), 460));
+  const pad = { top: 36, right: 16, bottom: 40, left: 64 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const all = series.flatMap((s) => s.points);
+  const times = all.map((p) => Date.parse(p.at));
+  const values = all.map((p) => p.values[metric.key]);
+  const [t0, t1] = [Math.min(...times) - DAY / 2, Math.max(...times) + DAY / 2];
+  let yTicks, sy;
+  // A log scale can't show zero, so zeros sit on the smallest value above it.
+  const log = historyLog && Math.max(...values) > 0;
+  const floor = log ? Math.min(...values.filter((v) => v > 0)) : 0;
+  if (log) {
+    const [y0, y1] = [floor / 1.25, Math.max(...values) * 1.25];
+    yTicks = logTicks(y0, y1, 4);
+    sy = (v) => pad.top + (Math.log(y1 / Math.max(v, floor)) / Math.log(y1 / y0)) * plotH;
+  } else {
+    const yStep = niceStep(Math.max(...values) - Math.min(...values), 5);
+    const y0 = Math.floor(Math.min(...values) / yStep) * yStep;
+    const y1 = Math.max(Math.ceil(Math.max(...values) / yStep) * yStep, y0 + yStep);
+    yTicks = Array.from({ length: Math.round((y1 - y0) / yStep) + 1 }, (_, i) => Number((y0 + i * yStep).toPrecision(6)));
+    sy = (v) => pad.top + ((y1 - v) / (y1 - y0)) * plotH;
+  }
+  const sx = (t) => pad.left + ((t - t0) / (t1 - t0)) * plotW;
+  const tick = (v) => (metric.label.startsWith("$") ? compact(v, metric) : v.toLocaleString("en-US"));
+  const day = (t) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+
+  const chart = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `${metric.label} for each runner over time` });
+  const grid = svg("g", { class: "axis" });
+  const dayStep = [1, 2, 7, 14, 28, 56].find((d) => (t1 - t0) / (d * DAY) <= plotW / 70) ?? 91;
+  for (let t = Math.ceil(t0 / DAY / dayStep) * dayStep * DAY; t <= t1; t += dayStep * DAY) {
+    grid.append(svg("line", { x1: sx(t), x2: sx(t), y1: pad.top, y2: pad.top + plotH }),
+      svg("text", { x: sx(t), y: pad.top + plotH + 18, "text-anchor": "middle" }, day(t)));
+  }
+  for (const v of yTicks) {
+    grid.append(svg("line", { x1: pad.left, x2: pad.left + plotW, y1: sy(v), y2: sy(v) }),
+      svg("text", { x: pad.left - 8, y: sy(v) + 4, "text-anchor": "end" }, tick(v)));
+  }
+  grid.append(svg("text", { class: "title", x: pad.left - 8, y: 16 }, `${metric.label} · ${metric.higher_is_better ? "higher" : "lower"} is better`));
+  chart.append(grid);
+
+  // A provider's second runner on a platform gets a dashed line, since they share a colour.
+  const seen = {};
+  const groups = series.map(({ r, points }) => {
+    const nth = (seen[r.provider] = (seen[r.provider] ?? -1) + 1);
+    const xy = points.map((p) => [sx(Date.parse(p.at)), sy(p.values[metric.key])]);
+    const g = svg("g", { class: "series", style: `--provider:${color(r.provider)}` },
+      xy.length > 1 ? svg("polyline", { class: nth ? "line dashed" : "line", points: xy.map((c) => c.join(",")).join(" ") }) : null,
+      ...points.map((p, i) => svg("a", { href: p.url, target: "_blank", rel: "noopener" },
+        svg("title", {}, `${r.provider_name} · ${r.label}\n${day(Date.parse(p.at))}: ${fmt(p.values[metric.key], metric)} · median of ${p.samples}`),
+        svg("circle", { class: "dot", cx: xy[i][0], cy: xy[i][1], r: 3.5 }))));
+    g.dataset.label = r.label;
+    return g;
+  });
+  chart.append(...groups);
+
+  const legend = el("ul", { className: "history-legend" }, ...series.map(({ r }, i) => {
+    const item = el("li", { title: r.label }, el("span", { className: groups[i].querySelector(".dashed") ? "key dashed" : "key", style: `--provider:${color(r.provider)}` }), r.provider_name);
+    item.addEventListener("mouseenter", () => {
+      chart.classList.add("focus");
+      groups[i].classList.add("on");
+    });
+    item.addEventListener("mouseleave", () => {
+      chart.classList.remove("focus");
+      groups[i].classList.remove("on");
+    });
+    return item;
+  }));
+  node.append(chart, legend);
+
+  const notes = ["Each dot is one benchmark run's median; hover for its value and click to open the run.",
+    "Only runs measured the same way as today's benchmark are shown."];
+  if (metric.key === "ci_cost") notes.push("Costs use today's list prices, so they change only when the time does.");
+  if (missing.length) notes.push(`No history yet: ${missing.map((r) => r.provider_name).join(", ")}.`);
+  node.append(el("p", { className: "caption scatter-notes", textContent: notes.join(" ") }));
 }
 
 // Miller projection in degree units, matching scripts/worldmap.py.
@@ -797,7 +1023,7 @@ function renderMap(data, everyRunner) {
     for (const city of marker.cities) {
       const item = el("li", {},
         el("span", { className: "where", textContent: city.name }),
-        el("span", { className: "who" }, ...city.runners.map((r) => el("span", { className: "nowrap" }, swatch(r), r.provider_name))));
+        el("span", { className: "who" }, ...city.runners.map((r) => el("span", { className: "nowrap" }, swatch(r), providerLink(r)))));
       item.dataset.marker = i;
       list.append(item);
     }
@@ -827,6 +1053,7 @@ function render(data, platform, afterRender) {
   for (const id of ["stats", "benchmarks", "runners", "map", "custom", "boards", "compare", "errors"]) {
     document.getElementById(id).replaceChildren();
   }
+  document.getElementById("stats-for").textContent = `${PLATFORMS.find(([key]) => key === platform)[1]} · ${runners.length} runners`;
   document.getElementById("meta").textContent =
     `Updated ${new Date(data.generated_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })} · median of 3 runs · benchmark v${data.benchmark_versions.join(", ")}`;
   renderStats(view);
@@ -835,6 +1062,7 @@ function render(data, platform, afterRender) {
   renderCustom(view);
   renderBoards(view);
   renderCompare(view);
+  renderHistory(view);
   renderMap(view, data.runners);
   renderErrors(view);
   renderCaveats(runners);
@@ -880,6 +1108,17 @@ function enableHeatMap(node) {
 }
 
 // Off unless the visitor turned it on, which stores "1".
+// Hardware tests are synthetic, so their columns are hidden unless the visitor turns them on.
+function enableHardware(node) {
+  const toggle = document.getElementById("hw-toggle");
+  const apply = () => node.classList.toggle("show-hw", toggle.checked);
+  toggle.checked = localStorage.getItem("hw") === "1";
+  toggle.addEventListener("change", () => {
+    localStorage.setItem("hw", toggle.checked ? "1" : "");
+    apply();
+  });
+  apply();
+}
 function enableVsGithub(node) {
   const toggle = document.getElementById("vs-toggle");
   const control = document.getElementById("vs-control");
@@ -900,12 +1139,37 @@ function enableVsGithub(node) {
   return apply;
 }
 
+const AGENT_PROMPT = `Help me choose a GitHub Actions runner provider, using the independent benchmarks at https://runnersbench.com.
+
+1. Read https://runnersbench.com/llms.txt for what the benchmarks measure and how to use the data, then fetch https://runnersbench.com/data.json for the latest results.
+2. Look at this repository's workflows in .github/workflows (and recent runs, if you can see them) to work out which platforms I use (Linux x64, Linux arm64, macOS), what my jobs do (builds, tests, linting, Docker builds), roughly how long they take and how often they run.
+3. Recommend the provider that fits best, with a fastest option and a cheapest option if they differ, and compare them with GitHub's own runners. Only compare runners on the same platform.
+4. Estimate my monthly cost on each, taking each provider's billing rounding and minimums into account, and point out any plan fees or other costs (pricing_caveat).
+5. Mention queue times, cache and Docker build speed, compliance (SOC 2, ISO 27001) and anything that would make switching harder, such as the runs-on labels I'd need to change.
+
+Link to each provider's website and say which date the results are from.`;
+
+function enableAgentPrompt() {
+  const button = document.getElementById("agent-copy");
+  const label = button.textContent;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(AGENT_PROMPT);
+      button.textContent = "Copied: paste it into your agent";
+    } catch {
+      // Without clipboard access (an insecure context or a denied permission), show the prompt to copy by hand.
+      prompt("Copy this prompt for your AI agent:", AGENT_PROMPT);
+    }
+    setTimeout(() => (button.textContent = label), 2500);
+  });
+}
+
 // Scrolls without touching location.hash, which holds the selected platform tab.
 function enableSectionNav() {
   const nav = document.querySelector(".section-nav");
   const links = [...nav.querySelectorAll("a")];
   const sections = links.map((a) => document.querySelector(a.getAttribute("href")));
-  const bar = nav.querySelector(".wrap");
+  const bar = nav.querySelector(".section-links");
   let shown;
   for (const [i, a] of links.entries()) {
     a.addEventListener("click", (e) => {
@@ -917,7 +1181,7 @@ function enableSectionNav() {
     const line = nav.offsetHeight + 24;
     let current = -1;
     sections.forEach((s, i) => {
-      if (s.getBoundingClientRect().top <= line) current = i;
+      if (!s.hidden && s.getBoundingClientRect().top <= line) current = i;
     });
     if (innerHeight + scrollY >= document.documentElement.scrollHeight - 2) current = sections.length - 1;
     if (current === shown) return;
@@ -931,16 +1195,24 @@ function enableSectionNav() {
 }
 
 async function main() {
+  enableAgentPrompt();
   document.getElementById("static-results")?.remove();
-  const data = await (await fetch("data.json", { cache: "no-cache" })).json();
+  const [data, past] = await Promise.all([
+    fetch("data.json", { cache: "no-cache" }).then((r) => r.json()),
+    fetch("history.json", { cache: "no-cache" }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+  ]);
+  historyData = past;
   color = (provider) => data.colors[provider];
   const version = Math.max(...data.benchmark_versions);
   Object.assign(document.getElementById("version"), { textContent: `v${version}`, title: `Benchmark version ${version}` });
   const resetHighlights = enableHighlighting(document.getElementById("benchmarks"));
   const applySort = enableSorting(document.getElementById("benchmarks"));
   enableHeatMap(document.getElementById("benchmarks"));
+  enableHardware(document.getElementById("benchmarks"));
   const applyVs = enableVsGithub(document.getElementById("benchmarks"));
+  enableScatterLog();
   enableScatterResize();
+  enableHistory();
   document.querySelectorAll(".scroll").forEach(showOverflow);
   renderTabs(data, (platform) =>
     render(data, platform, () => {
